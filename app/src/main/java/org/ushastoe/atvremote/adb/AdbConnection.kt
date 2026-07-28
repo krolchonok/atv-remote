@@ -7,6 +7,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -52,7 +54,10 @@ class AdbConnection(private val keyPair: AdbKeyPair) {
                     AdbProtocol.CNXN,
                     AdbProtocol.VERSION,
                     AdbProtocol.MAX_PAYLOAD,
-                    AdbProtocol.cstring("host::features=shell_v2,cmd"),
+                    // Only the plain `shell:` service is implemented here. Advertising
+                    // shell_v2 would invite the daemon to use its framed protocol, which
+                    // this client cannot parse.
+                    AdbProtocol.cstring("host::"),
                 )
             )
             withTimeout(HANDSHAKE_TIMEOUT_MS) { connected.await() }
@@ -69,11 +74,17 @@ class AdbConnection(private val keyPair: AdbKeyPair) {
         stream
     }
 
-    /** Runs one command and returns everything it printed. */
-    suspend fun shell(command: String): String {
+    /**
+     * Runs one command and returns everything it printed.
+     *
+     * The timeout matters: a command that produces its output but never exits — `getevent -p`
+     * with no argument does exactly that — would otherwise hold the session forever.
+     */
+    suspend fun shell(command: String, timeoutMs: Long = SHELL_TIMEOUT_MS): String {
         val stream = open("shell:$command")
         return try {
-            stream.readUntilClosed()
+            withTimeoutOrNull(timeoutMs) { stream.readUntilClosed() }
+                ?: throw IOException("Команда не завершилась: ${command.take(40)}")
         } finally {
             stream.close()
         }
@@ -115,9 +126,9 @@ class AdbConnection(private val keyPair: AdbKeyPair) {
                         send(AdbProtocol.Message(AdbProtocol.OKAY, message.arg1, message.arg0, ByteArray(0)))
                     }
 
-                    AdbProtocol.CLSE -> {
-                        streams.remove(message.arg1)?.onRemoteClose()
-                    }
+                    // The peer closing a stream needs no reply: adbd treats an extra CLSE
+                    // as a protocol error and drops the whole connection.
+                    AdbProtocol.CLSE -> streams.remove(message.arg1)?.onRemoteClose()
                 }
             }
         } catch (e: IOException) {
@@ -163,6 +174,7 @@ class AdbConnection(private val keyPair: AdbKeyPair) {
         const val CONNECT_TIMEOUT_MS = 6_000
         const val HANDSHAKE_TIMEOUT_MS = 10_000L
         const val OPEN_TIMEOUT_MS = 8_000L
+        const val SHELL_TIMEOUT_MS = 10_000L
     }
 }
 
@@ -175,6 +187,10 @@ class AdbStream(
     private val ready = CompletableDeferred<Unit>()
     private val data = Channel<ByteArray>(Channel.UNLIMITED)
 
+    /** OKAY doubles as the write acknowledgement once the stream is open. */
+    private val writeAcks = Channel<Unit>(Channel.CONFLATED)
+    private val writeMutex = Mutex()
+
     @Volatile
     private var closed = false
 
@@ -182,7 +198,11 @@ class AdbStream(
 
     internal fun onReady(remote: Int) {
         remoteId = remote
-        ready.complete(Unit)
+        if (!ready.isCompleted) {
+            ready.complete(Unit)
+        } else {
+            writeAcks.trySend(Unit)
+        }
     }
 
     internal fun onData(payload: ByteArray) {
@@ -195,17 +215,27 @@ class AdbStream(
         data.close()
     }
 
-    /** Writes a command line. The shell on the far side is a plain interactive shell. */
-    suspend fun writeLine(line: String) = withContext(Dispatchers.IO) {
+    /**
+     * Writes a command line and waits for the acknowledgement.
+     *
+     * ADB allows only one unacknowledged write per stream; firing the next one early makes
+     * the daemon drop the whole connection, which showed up as a remote that looked
+     * connected but did nothing.
+     */
+    suspend fun writeLine(line: String): Unit = withContext(Dispatchers.IO) {
         if (closed) throw IOException("stream is closed")
-        connection.send(
-            AdbProtocol.Message(
-                AdbProtocol.WRTE,
-                localId,
-                remoteId,
-                (line + "\n").toByteArray(Charsets.UTF_8),
+        writeMutex.withLock {
+            connection.send(
+                AdbProtocol.Message(
+                    AdbProtocol.WRTE,
+                    localId,
+                    remoteId,
+                    (line + "\n").toByteArray(Charsets.UTF_8),
+                )
             )
-        )
+            val acked = withTimeoutOrNull(WRITE_ACK_TIMEOUT_MS) { writeAcks.receive() }
+            if (acked == null) throw IOException("приставка не подтвердила запись")
+        }
     }
 
     /** Collects output until the device closes the stream. */
@@ -247,5 +277,9 @@ class AdbStream(
             connection.send(AdbProtocol.Message(AdbProtocol.CLSE, localId, remoteId, ByteArray(0)))
         }
         data.close()
+    }
+
+    private companion object {
+        const val WRITE_ACK_TIMEOUT_MS = 8_000L
     }
 }

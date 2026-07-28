@@ -53,8 +53,9 @@ class AdbRemote(context: Context) {
     @Volatile
     private var inputDevice: String? = null
 
+    /** Android key label -> scan code, read from the chosen device's own key layout. */
     @Volatile
-    private var supportedKeys: Set<String> = emptySet()
+    private var keyLayout: Map<String, Int> = emptyMap()
 
     @Volatile
     private var typingDevice: String? = null
@@ -69,6 +70,10 @@ class AdbRemote(context: Context) {
 
     @Volatile
     private var allDevices: List<InputDevice> = emptyList()
+
+    /** Device path -> numeric key codes the kernel will accept for it. */
+    @Volatile
+    private var capabilities: Map<String, Set<Int>> = emptyMap()
 
     private val pendingLock = Any()
     private var pendingDelete = 0
@@ -93,7 +98,7 @@ class AdbRemote(context: Context) {
                 return Outcome.AuthRequired
             } catch (e: IOException) {
                 failures++
-                Log.d(TAG, "session with $host ended: ${e.message}")
+                Log.d(TAG, "session with $host ended", e)
                 _state.update {
                     it.copy(status = Status.Failed, error = describe(e))
                 }
@@ -113,11 +118,12 @@ class AdbRemote(context: Context) {
 
         val model = adb.shell("getprop ro.product.model").trim().ifBlank { null }
         resolveInputDevice(adb)
-        resolveTypingDevice(adb)
+        resolveTypingDevice()
 
         // One long-lived shell carries every key press; opening a stream per press would
         // add a round trip each time.
         keyStream = adb.open("shell:")
+        Log.d(TAG, "control shell opened")
 
         _state.update {
             it.copy(
@@ -147,64 +153,141 @@ class AdbRemote(context: Context) {
             delay(HEARTBEAT_INTERVAL_MS)
 
             stream.discardPending()
+            Log.d(TAG, "heartbeat: writing")
             stream.writeLine("echo $HEARTBEAT_MARKER")
+            Log.d(TAG, "heartbeat: written, waiting for marker")
             if (!stream.awaitMarker(HEARTBEAT_MARKER, HEARTBEAT_TIMEOUT_MS)) {
                 throw IOException("Приставка перестала отвечать")
             }
+            Log.d(TAG, "heartbeat: ok")
             if (!adb.isConnected) throw IOException("Соединение с приставкой закрыто")
         }
     }
 
     /**
-     * Picks the input device that understands the most of our keys. Numbering under
-     * /dev/input is not stable across reboots, and the node belonging to a Bluetooth remote
-     * disappears when that remote does, so this is resolved fresh on every connection.
+     * Works out where to inject and which scan codes to use.
+     *
+     * Scan codes are not portable: this box maps HOME to 102 and play/pause to 119, where
+     * the generic layout uses 172 and 164. So rather than guessing, the device's own key
+     * layout file is read and the mapping is built from it. Everything is resolved afresh on
+     * each connection — /dev/input numbering shifts between reboots and the node belonging
+     * to a Bluetooth remote disappears along with that remote.
      */
     private suspend fun resolveInputDevice(adb: AdbConnection) {
-        val listing = adb.shell("getevent -pl")
-        val wanted = LINUX_KEYS.values.toSet()
+        val devices = parseInputDevices(adb.shell("dumpsys input"))
+        val layouts = readKeyLayouts(adb, devices.mapNotNull { it.keyLayoutFile }.distinct())
 
-        val candidates = mutableListOf<InputDevice>()
-        var currentPath: String? = null
-        var currentKeys = mutableSetOf<String>()
-
-        fun flush() {
-            val path = currentPath ?: return
-            candidates += InputDevice(path, currentKeys.toSet())
-        }
-
-        for (line in listing.lineSequence()) {
-            val added = ADD_DEVICE.find(line)
-            if (added != null) {
-                flush()
-                currentPath = added.groupValues[1]
-                currentKeys = mutableSetOf()
-                continue
-            }
-            KEY_NAME.findAll(line).forEach { currentKeys.add(it.value) }
-        }
-        flush()
-
-        // Most keys wins. On a tie prefer the lower event number: built-in devices are
-        // enumerated first and are always there, whereas the node belonging to a Bluetooth
-        // remote disappears the moment that remote disconnects.
-        val best = candidates.maxWithOrNull(
-            compareBy<InputDevice> { it.keys.count { key -> key in wanted } }
-                .thenByDescending { it.index }
+        // Each device is queried by name: `getevent -p` with no argument prints everything
+        // and then keeps the stream open, which stalls the whole session.
+        capabilities = parseCapabilities(
+            adb.shell(devices.joinToString("; ") { "getevent -p '${it.path}'" })
         )
 
-        allDevices = candidates
+        // A device needs both halves to be useful: its layout has to name the key, and the
+        // kernel has to accept that code — undeclared codes are dropped silently. Several
+        // devices here share one layout file, so the layout alone cannot tell them apart.
+        fun usableKeys(device: InputDevice): Int {
+            val layout = layouts[device.keyLayoutFile] ?: return 0
+            val supported = capabilities[device.path].orEmpty()
+            return ACTION_LABELS.values.count { label -> layout[label] in supported }
+        }
+
+        val best = devices.maxWithOrNull(
+            compareBy<InputDevice> { usableKeys(it) }.thenByDescending { it.index }
+        )
+
+        allDevices = devices
         inputDevice = best?.path
-        supportedKeys = best?.keys.orEmpty()
+        keyLayout = best?.let { layouts[it.keyLayoutFile] }.orEmpty()
         Log.i(
             TAG,
-            "injecting into ${best?.path} " +
-                "(${supportedKeys.count { it in wanted }} of ${wanted.size} keys)",
+            "injecting into ${inputDevice} using ${best?.keyLayoutFile} " +
+                "(${best?.let(::usableKeys)} of ${ACTION_LABELS.size} keys)",
         )
     }
 
-    private data class InputDevice(val path: String, val keys: Set<String>) {
+    /** Numeric key codes each device actually reports, from `getevent -p`. */
+    private fun parseCapabilities(output: String): Map<String, Set<Int>> {
+        val result = mutableMapOf<String, MutableSet<Int>>()
+        var path: String? = null
+        var inKeySection = false
+
+        for (line in output.lineSequence()) {
+            ADD_DEVICE.find(line)?.let {
+                path = it.groupValues[1]
+                inKeySection = false
+                return@let
+            }
+            when {
+                KEY_SECTION.containsMatchIn(line) -> inKeySection = true
+                // Any other section header ends the key list.
+                SECTION.containsMatchIn(line) -> inKeySection = false
+            }
+            if (!inKeySection) continue
+
+            val codes = result.getOrPut(path ?: continue) { mutableSetOf() }
+            HEX_CODE.findAll(line).forEach { codes.add(it.value.toInt(16)) }
+        }
+        return result
+    }
+
+    private fun parseInputDevices(dump: String): List<InputDevice> {
+        val devices = mutableListOf<InputDevice>()
+        var classes = 0L
+        var path: String? = null
+
+        for (line in dump.lineSequence()) {
+            CLASSES.find(line)?.let { classes = it.groupValues[1].toLong(16) }
+            PATH.find(line)?.let { path = it.groupValues[1] }
+            // KeyLayoutFile closes a device block: everything needed has been seen by then.
+            KEY_LAYOUT.find(line)?.let { match ->
+                path?.let { devices += InputDevice(it, classes, match.groupValues[1]) }
+                path = null
+                classes = 0
+            }
+        }
+        return devices
+    }
+
+    /** Reads the referenced layout files in one round trip and parses `key <code> <LABEL>`. */
+    private suspend fun readKeyLayouts(
+        adb: AdbConnection,
+        files: List<String>,
+    ): Map<String, Map<String, Int>> {
+        if (files.isEmpty()) return emptyMap()
+
+        val command = files.joinToString("; ") { "echo '$LAYOUT_SEPARATOR$it'; cat '$it' 2>/dev/null" }
+        val output = adb.shell(command)
+
+        val result = mutableMapOf<String, Map<String, Int>>()
+        var current: String? = null
+        var entries = mutableMapOf<String, Int>()
+
+        for (line in output.lineSequence()) {
+            val header = line.trim().removePrefix(LAYOUT_SEPARATOR)
+            if (header != line.trim()) {
+                current?.let { result[it] = entries }
+                current = header
+                entries = mutableMapOf()
+                continue
+            }
+            KEY_ENTRY.find(line)?.let { match ->
+                val code = match.groupValues[1].toIntOrNull() ?: return@let
+                // Layouts often list several codes for one label; the first one wins.
+                entries.putIfAbsent(match.groupValues[2], code)
+            }
+        }
+        current?.let { result[it] = entries }
+        return result
+    }
+
+    private data class InputDevice(
+        val path: String,
+        val classes: Long,
+        val keyLayoutFile: String?,
+    ) {
         val index: Int = path.substringAfter("event", "").toIntOrNull() ?: Int.MAX_VALUE
+        val isAlphabetic: Boolean = classes and CLASS_ALPHAKEY != 0L
     }
 
     /** A character as the keyboard produces it: a key, possibly with shift held. */
@@ -218,25 +301,14 @@ class AdbRemote(context: Context) {
      * same key codes happily and silently produces no text, which is exactly what went
      * wrong before.
      */
-    private suspend fun resolveTypingDevice(adb: AdbConnection) {
-        val dump = adb.shell("dumpsys input")
-        var classes = 0L
-        var found: String? = null
-
-        for (line in dump.lineSequence()) {
-            CLASSES.find(line)?.let {
-                classes = it.groupValues[1].toLong(16)
-                return@let
-            }
-            val path = PATH.find(line)?.groupValues?.get(1) ?: continue
-            if (found == null && classes and CLASS_ALPHAKEY != 0L) {
-                found = path
-            }
-            classes = 0
-        }
-
+    private fun resolveTypingDevice() {
+        val found = allDevices.firstOrNull { it.isAlphabetic }?.path
         typingDevice = found
-        typingCanShift = allDevices.find { it.path == found }?.keys?.contains("KEY_LEFTSHIFT") == true
+
+        // The kernel silently drops key codes a device never advertised, so whether shift
+        // is usable has to come from the device's own capability list.
+        typingCanShift = KEY_LEFTSHIFT in capabilities[found].orEmpty()
+
         Log.i(
             TAG,
             "typing through ${found ?: "input text (no alphabetic keyboard present)"}" +
@@ -253,14 +325,14 @@ class AdbRemote(context: Context) {
     fun sendAction(scope: CoroutineScope, action: RemoteAction) {
         val stream = keyStream ?: return
         val device = inputDevice
-        val linuxKey = LINUX_KEYS[action]
-        val linuxCode = LINUX_CODES[action]
+        val scanCode = ACTION_LABELS[action]?.let { keyLayout[it] }
 
-        val command = if (device != null && linuxKey != null && linuxCode != null && linuxKey in supportedKeys) {
-            "sendevent $device 1 $linuxCode 1; sendevent $device 0 0 0; " +
-                "sendevent $device 1 $linuxCode 0; sendevent $device 0 0 0"
+        val command = if (device != null && scanCode != null) {
+            "sendevent $device 1 $scanCode 1; sendevent $device 0 0 0; " +
+                "sendevent $device 1 $scanCode 0; sendevent $device 0 0 0"
         } else {
-            // No raw equivalent on this device: fall back to the slow but universal path.
+            // This device's layout has no scan code for the key: fall back to the slow but
+            // universal path.
             "input keyevent ${ANDROID_CODES[action]}"
         }
 
@@ -410,9 +482,14 @@ class AdbRemote(context: Context) {
         const val HEARTBEAT_MARKER = "atv-alive"
 
         val ADD_DEVICE = Regex("""add device \d+: (\S+)""")
-        val KEY_NAME = Regex("""KEY_[A-Z0-9_]+""")
+        val KEY_SECTION = Regex("""^\s+KEY \(0001\):""")
+        val SECTION = Regex("""^\s+(?!KEY \(0001\))[A-Z]+ \(\d+\):|^\s+input props:""")
+        val HEX_CODE = Regex("""\b[0-9a-f]{4}\b""")
         val CLASSES = Regex("""Classes:\s*0x([0-9a-fA-F]+)""")
         val PATH = Regex("""Path:\s*(/dev/input/\S+)""")
+        val KEY_LAYOUT = Regex("""KeyLayoutFile:\s*(\S+)""")
+        val KEY_ENTRY = Regex("""^\s*key\s+(\d+)\s+([A-Z0-9_]+)""")
+        const val LAYOUT_SEPARATOR = "###LAYOUT###"
 
         /** INPUT_DEVICE_CLASS_ALPHAKEY — the bit that gives a device a character map. */
         const val CLASS_ALPHAKEY = 0x2L
@@ -459,43 +536,30 @@ class AdbRemote(context: Context) {
             SHIFTED.forEach { (char, code) -> put(char, KeyStroke(code, shift = true)) }
         }
 
-        /** Linux input key names, used to check what the chosen device actually supports. */
-        val LINUX_KEYS = mapOf(
-            RemoteAction.Up to "KEY_UP",
-            RemoteAction.Down to "KEY_DOWN",
-            RemoteAction.Left to "KEY_LEFT",
-            RemoteAction.Right to "KEY_RIGHT",
-            RemoteAction.Ok to "KEY_ENTER",
-            RemoteAction.Back to "KEY_BACK",
-            RemoteAction.Home to "KEY_HOMEPAGE",
-            RemoteAction.Menu to "KEY_MENU",
-            RemoteAction.Search to "KEY_SEARCH",
-            RemoteAction.Power to "KEY_POWER",
-            RemoteAction.VolumeUp to "KEY_VOLUMEUP",
-            RemoteAction.VolumeDown to "KEY_VOLUMEDOWN",
-            RemoteAction.Mute to "KEY_MUTE",
-            RemoteAction.PlayPause to "KEY_PLAYPAUSE",
-            RemoteAction.Rewind to "KEY_REWIND",
-            RemoteAction.Forward to "KEY_FASTFORWARD",
-        )
-
-        val LINUX_CODES = mapOf(
-            RemoteAction.Up to 103,
-            RemoteAction.Down to 108,
-            RemoteAction.Left to 105,
-            RemoteAction.Right to 106,
-            RemoteAction.Ok to 28,
-            RemoteAction.Back to 158,
-            RemoteAction.Home to 172,
-            RemoteAction.Menu to 139,
-            RemoteAction.Search to 217,
-            RemoteAction.Power to 116,
-            RemoteAction.VolumeUp to 115,
-            RemoteAction.VolumeDown to 114,
-            RemoteAction.Mute to 113,
-            RemoteAction.PlayPause to 164,
-            RemoteAction.Rewind to 168,
-            RemoteAction.Forward to 208,
+        /**
+         * Android key labels as they appear in `.kl` files. The scan code behind each label
+         * is read from the device, because vendors pick their own: this box puts HOME on
+         * 102 and play/pause on 119, where the generic layout uses 172 and 164.
+         */
+        val ACTION_LABELS = mapOf(
+            RemoteAction.Up to "DPAD_UP",
+            RemoteAction.Down to "DPAD_DOWN",
+            RemoteAction.Left to "DPAD_LEFT",
+            RemoteAction.Right to "DPAD_RIGHT",
+            RemoteAction.Ok to "DPAD_CENTER",
+            RemoteAction.Back to "BACK",
+            RemoteAction.Home to "HOME",
+            RemoteAction.Menu to "MENU",
+            RemoteAction.Apps to "APP_SWITCH",
+            RemoteAction.Search to "SEARCH",
+            RemoteAction.Settings to "SETTINGS",
+            RemoteAction.Power to "POWER",
+            RemoteAction.VolumeUp to "VOLUME_UP",
+            RemoteAction.VolumeDown to "VOLUME_DOWN",
+            RemoteAction.Mute to "VOLUME_MUTE",
+            RemoteAction.PlayPause to "MEDIA_PLAY_PAUSE",
+            RemoteAction.Rewind to "MEDIA_REWIND",
+            RemoteAction.Forward to "MEDIA_FAST_FORWARD",
         )
 
         /** Android key codes for the fallback path, including keys with no Linux name. */
