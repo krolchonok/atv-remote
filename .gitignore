@@ -1,0 +1,21 @@
+# Gradle / Android build output
+.gradle/
+build/
+.kotlin/
+/captures/
+.cxx/
+.externalNativeBuild/
+
+# Local machine configuration (contains the SDK path)
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# Signing material — never commit these
+keystore.properties
+*.jks
+*.keystore
+
+.DS_Store
