@@ -14,8 +14,6 @@ enum class RemoteAction {
     Ok,
     Back,
     Home,
-    Menu,
-    Apps,
     Search,
     Settings,
     Power,

@@ -47,11 +47,11 @@ fun ColumnScope.RemotePad(onAction: (RemoteAction) -> Unit) {
         modifier = Modifier.align(Alignment.CenterHorizontally).fillMaxWidth(0.9f).sizeIn(maxWidth = 340.dp),
     )
 
+    // "Апп" and "Меню" used to live here. This box has no task switcher, and neither the
+    // launcher nor the media apps react to the menu key, so the buttons only took up room.
     KeyRow {
         LabelKey("Назад", { onAction(RemoteAction.Back) }, Modifier.weight(1f).height(56.dp))
         LabelKey("Дом", { onAction(RemoteAction.Home) }, Modifier.weight(1f).height(56.dp))
-        LabelKey("Апп", { onAction(RemoteAction.Apps) }, Modifier.weight(1f).height(56.dp))
-        LabelKey("Меню", { onAction(RemoteAction.Menu) }, Modifier.weight(1f).height(56.dp))
     }
 
     KeyRow {
